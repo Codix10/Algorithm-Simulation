@@ -7,7 +7,7 @@ sorting/heap/permutation utilities.
 
 from algorithms.structures import MinHeap, UnionFind
 
-MAX_TSP_VERTICES = 9
+MAX_TSP_VERTICES = 10
 
 GRAPH_INFO = {
     "Kruskal": {
