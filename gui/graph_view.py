@@ -4,7 +4,9 @@ import math
 import tkinter as tk
 from tkinter import ttk
 
+from algorithms.complexity_estimator import estimate_complexity
 from algorithms.graph import GRAPH_INFO, dijkstra, floyd_warshall, kruskal, tsp_bruteforce
+from algorithms.path_enumeration import possible_paths
 from graph_generator import (
     generate_random_graph,
     is_connected,
@@ -36,6 +38,9 @@ COLORS = {
     "edge_reject": "#dc2626",
     "edge_active": "#2563eb",
     "edge_tour": "#f59e0b",
+    "preview_edge": "#9333ea",
+    "preview_node_fill": "#e9d5ff",
+    "preview_node_outline": "#7e22ce",
     "cell_bg": "#ffffff",
     "cell_border": "#cbd5e1",
     "cell_header": "#e2e8f0",
@@ -65,10 +70,32 @@ class GraphView(ttk.Frame):
         self._directed_var = tk.BooleanVar(value=False)
         self._algo_var = tk.StringVar(value=ALGO_NAMES[0])
         self._source_var = tk.StringVar(value="0")
+        self._target_var = tk.StringVar(value="All")
         self._speed_var = tk.DoubleVar(value=65.0)
         self._speed_label_var = tk.StringVar(value="220 ms/step")
         self._validation_var = tk.StringVar(value="")
         self._status_var = tk.StringVar(value="Generate a graph and select an algorithm to run.")
+
+        self._preview_after_id = None
+        self._preview_request_id = 0
+        self._preview_items = []
+        self._selected_preview_item = None
+        self._latest_estimate = None
+
+        self._prev_header_var = tk.StringVar(value="No graph loaded.")
+        self._prev_case_vars = {
+            case: {
+                "formula": tk.StringVar(value="-"),
+                "expression": tk.StringVar(value="-"),
+                "value": tk.StringVar(value="-"),
+                "reason": tk.StringVar(value=""),
+            }
+            for case in ("best", "average", "worst", "space")
+        }
+        self._prev_paths_title_var = tk.StringVar(value="Possible Paths / Tours / Trees")
+        self._prev_paths_count_var = tk.StringVar(value="Generate a graph to preview.")
+        self._prev_paths_note_var = tk.StringVar(value="")
+        self._comparison_var = tk.StringVar(value="")
 
         self._playback = PlaybackController(self, self._on_step, self._on_finish, default_delay_ms=220)
 
@@ -148,9 +175,21 @@ class GraphView(ttk.Frame):
             width=18,
         )
         self._source_combo.grid(row=1, column=1, sticky="ew", pady=3, padx=(6, 0))
+        self._source_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_source_or_target_changed())
+
+        ttk.Label(algo_frame, text="Target (Preview):").grid(row=2, column=0, sticky="w", pady=3)
+        self._target_combo = ttk.Combobox(
+            algo_frame,
+            textvariable=self._target_var,
+            values=("All", "0"),
+            state="readonly",
+            width=18,
+        )
+        self._target_combo.grid(row=2, column=1, sticky="ew", pady=3, padx=(6, 0))
+        self._target_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_source_or_target_changed())
 
         ttk.Button(algo_frame, text="Run Algorithm", command=self.run_algorithm).grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0)
+            row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0)
         )
 
         # 3. Playback Controls Frame
@@ -198,6 +237,7 @@ class GraphView(ttk.Frame):
             (COLORS["edge_reject"], "Rejected edge (Kruskal)"),
             (COLORS["node_active_fill"], "Active node / k pivot"),
             (COLORS["edge_active"], "Relaxing / Candidate tour"),
+            (COLORS["preview_edge"], "Preview path / tour / tree"),
         ]
         for idx, (swatch, desc) in enumerate(legend_items):
             box = tk.Canvas(legend_frame, width=14, height=14, highlightthickness=1, highlightbackground="#64748b")
@@ -231,12 +271,151 @@ class GraphView(ttk.Frame):
         self._canvas.grid(row=1, column=0, sticky="nsew")
         self._canvas.bind("<Configure>", lambda _e: self._redraw())
 
-        # Right InfoPanel Column
-        right = ttk.Frame(self, width=250)
-        right.grid(row=0, column=2, sticky="ns")
+        # Right Preview + Run Info Column
+        right = ttk.Frame(self, width=380)
+        right.grid(row=0, column=2, sticky="nsew")
         right.columnconfigure(0, weight=1)
-        self._info_panel = InfoPanel(right)
+        right.rowconfigure(0, weight=1)
+
+        self._right_notebook = ttk.Notebook(right)
+        self._right_notebook.grid(row=0, column=0, sticky="nsew")
+
+        preview_tab = ttk.Frame(self._right_notebook, padding=6)
+        preview_tab.columnconfigure(0, weight=1)
+        preview_tab.rowconfigure(1, weight=1)
+        self._right_notebook.add(preview_tab, text="Pre-Run Preview")
+
+        self._build_complexity_preview_panel(preview_tab)
+        self._build_paths_preview_panel(preview_tab)
+
+        info_tab = ttk.Frame(self._right_notebook, padding=6)
+        info_tab.columnconfigure(0, weight=1)
+        self._right_notebook.add(info_tab, text="Run Info")
+
+        self._info_panel = InfoPanel(info_tab)
         self._info_panel.grid(row=0, column=0, sticky="new")
+        ttk.Label(
+            info_tab,
+            textvariable=self._comparison_var,
+            wraplength=340,
+            foreground="#1e3a8a",
+            font=("TkDefaultFont", 9, "bold"),
+        ).grid(row=1, column=0, sticky="ew", padx=8, pady=(6, 0))
+
+    def _build_complexity_preview_panel(self, parent):
+        comp_box = ttk.LabelFrame(parent, text="Calculated Complexity (From Graph V & E)", padding=8)
+        comp_box.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        comp_box.columnconfigure(1, weight=1)
+        comp_box.columnconfigure(2, weight=1)
+        comp_box.columnconfigure(3, weight=1)
+
+        ttk.Label(
+            comp_box,
+            textvariable=self._prev_header_var,
+            wraplength=350,
+            font=("TkDefaultFont", 9, "bold"),
+            foreground="#0f172a",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        headers = ("Case", "Big-O", "Substituted", "Est. Ops")
+        for col_idx, title in enumerate(headers):
+            ttk.Label(comp_box, text=title, font=("TkDefaultFont", 8, "bold"), foreground="#475569").grid(
+                row=1, column=col_idx, sticky="w", padx=(0, 6), pady=(0, 2)
+            )
+
+        row_cursor = 2
+        labels = [("Best", "best"), ("Average", "average"), ("Worst", "worst"), ("Space", "space")]
+        for label_text, key in labels:
+            cvars = self._prev_case_vars[key]
+            ttk.Label(comp_box, text=f"{label_text}:", font=("TkDefaultFont", 8, "bold")).grid(
+                row=row_cursor, column=0, sticky="w", padx=(0, 6)
+            )
+            ttk.Label(comp_box, textvariable=cvars["formula"], font=("TkDefaultFont", 8)).grid(
+                row=row_cursor, column=1, sticky="w", padx=(0, 6)
+            )
+            ttk.Label(comp_box, textvariable=cvars["expression"], font=("TkDefaultFont", 8)).grid(
+                row=row_cursor, column=2, sticky="w", padx=(0, 6)
+            )
+            ttk.Label(comp_box, textvariable=cvars["value"], font=("TkDefaultFont", 8, "bold")).grid(
+                row=row_cursor, column=3, sticky="w"
+            )
+            row_cursor += 1
+            ttk.Label(
+                comp_box,
+                textvariable=cvars["reason"],
+                wraplength=350,
+                font=("TkDefaultFont", 7),
+                foreground="#64748b",
+            ).grid(row=row_cursor, column=0, columnspan=4, sticky="w", pady=(0, 4))
+            row_cursor += 1
+
+        ttk.Label(
+            comp_box,
+            text="Estimates grow with the formula; Big-O ignores constant factors.",
+            wraplength=350,
+            font=("TkDefaultFont", 8, "italic"),
+            foreground="#475569",
+        ).grid(row=row_cursor, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        row_cursor += 1
+
+        ttk.Label(
+            comp_box,
+            textvariable=self._comparison_var,
+            wraplength=350,
+            font=("TkDefaultFont", 8, "bold"),
+            foreground="#1e3a8a",
+        ).grid(row=row_cursor, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+    def _build_paths_preview_panel(self, parent):
+        paths_box = ttk.LabelFrame(parent, text="Possible Paths Preview", padding=8)
+        paths_box.grid(row=1, column=0, sticky="nsew")
+        paths_box.columnconfigure(0, weight=1)
+        paths_box.rowconfigure(3, weight=1)
+
+        ttk.Label(
+            paths_box,
+            textvariable=self._prev_paths_title_var,
+            wraplength=350,
+            font=("TkDefaultFont", 9, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(
+            paths_box,
+            textvariable=self._prev_paths_count_var,
+            wraplength=350,
+            font=("TkDefaultFont", 8),
+            foreground="#1e293b",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        ttk.Label(
+            paths_box,
+            textvariable=self._prev_paths_note_var,
+            wraplength=350,
+            font=("TkDefaultFont", 8),
+            foreground="#64748b",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        self._paths_tree = ttk.Treeview(
+            paths_box,
+            columns=("entry",),
+            show="headings",
+            selectmode="browse",
+            height=9,
+        )
+        self._paths_tree.heading("entry", text="Candidate (click to highlight on canvas)")
+        self._paths_tree.column("entry", width=330, minwidth=240, stretch=True)
+        self._paths_tree.grid(row=3, column=0, sticky="nsew")
+        self._paths_tree.bind("<<TreeviewSelect>>", self._on_preview_item_selected)
+
+        v_scroll = ttk.Scrollbar(paths_box, orient="vertical", command=self._paths_tree.yview)
+        v_scroll.grid(row=3, column=1, sticky="ns")
+        h_scroll = ttk.Scrollbar(paths_box, orient="horizontal", command=self._paths_tree.xview)
+        h_scroll.grid(row=4, column=0, sticky="ew")
+        self._paths_tree.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+
+        ttk.Button(paths_box, text="Clear Highlight", command=self.clear_preview_highlight).grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0)
+        )
 
     # ------------------------------------------------------------------
     # Input Validation & Graph Generation
@@ -272,11 +451,16 @@ class GraphView(ttk.Frame):
         if not self._graph or self._graph["n"] <= 0:
             self._source_combo["values"] = ("0",)
             self._source_var.set("0")
+            self._target_combo["values"] = ("All", "0")
+            self._target_var.set("All")
             return
         values = tuple(str(i) for i in range(self._graph["n"]))
         self._source_combo["values"] = values
         if self._source_var.get() not in values:
             self._source_var.set("0")
+        self._target_combo["values"] = ("All",) + values
+        if self._target_var.get() not in self._target_combo["values"]:
+            self._target_var.set("All")
 
     def generate_graph(self, initial=False):
         """Validate V/E counts and generate a new random connected weighted graph."""
@@ -291,6 +475,8 @@ class GraphView(ttk.Frame):
         self._info_panel.clear_run_stats()
         self._visual_mode = "graph"
         self._visual_state = {}
+        self.clear_preview_highlight()
+        self._schedule_preview_update()
         self._redraw()
 
         if not initial:
@@ -359,6 +545,8 @@ class GraphView(ttk.Frame):
             self._info_panel.clear_run_stats()
             self._visual_mode = "graph"
             self._visual_state = {}
+            self.clear_preview_highlight()
+            self._schedule_preview_update()
             self._redraw()
             conn_msg = "connected" if is_connected(graph) else "disconnected"
             self._set_validation(f"Loaded custom {conn_msg} graph (V={n}, E={len(raw_edges)}).", is_error=False)
@@ -380,6 +568,87 @@ class GraphView(ttk.Frame):
 
         uses_source = algo in ("Dijkstra", "Brute-Force TSP")
         self._source_combo.configure(state="readonly" if uses_source else "disabled")
+        uses_target = algo in ("Dijkstra", "Floyd-Warshall")
+        self._target_combo.configure(state="readonly" if uses_target else "disabled")
+        self._schedule_preview_update()
+
+    def _on_source_or_target_changed(self):
+        self._schedule_preview_update()
+
+    def _schedule_preview_update(self):
+        self._preview_request_id += 1
+        request_id = self._preview_request_id
+        if self._preview_after_id is not None:
+            self.after_cancel(self._preview_after_id)
+        self._preview_after_id = self.after(50, lambda: self._update_preview(request_id))
+
+    def _update_preview(self, request_id):
+        if request_id != self._preview_request_id:
+            return
+        self._preview_after_id = None
+        if self._graph is None:
+            return
+
+        algorithm = self._algo_var.get()
+        source = int(self._source_var.get())
+        target_value = self._target_var.get()
+        target = int(target_value) if target_value != "All" else None
+
+        estimate = estimate_complexity(algorithm, self._graph)
+        self._latest_estimate = estimate
+        self._prev_header_var.set(
+            f"{estimate['name']} | V={estimate['V']}, E={estimate['E']} | "
+            f"{estimate['graph_type']} ({estimate['density']:.0%} density) | Class: {estimate['class']}"
+        )
+        for case_name, case in estimate["cases"].items():
+            case_vars = self._prev_case_vars[case_name]
+            case_vars["formula"].set(case["formula"])
+            case_vars["expression"].set(case["expression"])
+            case_vars["value"].set(case["value_text"])
+            case_vars["reason"].set(case["reason"])
+        space = estimate["space"]
+        self._prev_case_vars["space"]["formula"].set(space["formula"])
+        self._prev_case_vars["space"]["expression"].set(space["expression"])
+        self._prev_case_vars["space"]["value"].set(space["value_text"])
+        self._prev_case_vars["space"]["reason"].set(space["reason"])
+        self._comparison_var.set(
+            f"{estimate['name']} uses {estimate['cases']['average']['formula']} time "
+            f"and {space['formula']} space."
+        )
+
+        if algorithm not in ("Dijkstra", "Floyd-Warshall"):
+            target = None
+        result = possible_paths(algorithm, self._graph, source=source, target=target, limit=200)
+        self._preview_items = result["items"]
+        self._selected_preview_item = None
+        children = self._paths_tree.get_children()
+        if children:
+            self._paths_tree.delete(*children)
+        for index, item in enumerate(self._preview_items):
+            self._paths_tree.insert("", "end", iid=str(index), values=(item["label"],))
+
+        self._prev_paths_title_var.set(result["title"])
+        total_label = f"{result['total']:,}" if result["total_exact"] else f"at least {result['total']:,}"
+        self._prev_paths_count_var.set(
+            f"{total_label} candidate(s); showing {len(self._preview_items)}."
+        )
+        self._prev_paths_note_var.set(result["note"])
+        self._redraw()
+
+    def _on_preview_item_selected(self, _event=None):
+        selection = self._paths_tree.selection()
+        if not selection:
+            self._selected_preview_item = None
+        else:
+            self._selected_preview_item = self._preview_items[int(selection[0])]
+        self._redraw()
+
+    def clear_preview_highlight(self):
+        selection = self._paths_tree.selection()
+        if selection:
+            self._paths_tree.selection_remove(*selection)
+        self._selected_preview_item = None
+        self._redraw()
 
     def _on_speed_changed(self, value):
         # Map slider 1..100 (slow..fast) to delay 1000ms..20ms
@@ -748,6 +1017,8 @@ class GraphView(ttk.Frame):
         active_edge = self._visual_state.get("active_edge")
         tour_edges = self._visual_state.get("tour_edges", set())
         best_tour_edges = self._visual_state.get("best_tour_edges", set())
+        preview_item = self._selected_preview_item or {}
+        preview_vertices = set(preview_item.get("vertices", ()))
 
         # Draw edges first
         for u, v, w in self._graph["edges"]:
@@ -804,6 +1075,29 @@ class GraphView(ttk.Frame):
                 )
                 self._canvas.tag_raise(txt, bg)
 
+        preview_edges = preview_item.get("edges")
+        if preview_edges is None:
+            vertices = preview_item.get("vertices", ())
+            preview_edges = zip(vertices, vertices[1:])
+        for edge in preview_edges:
+            u, v = edge[:2]
+            x1, y1 = self._node_positions[u]
+            x2, y2 = self._node_positions[v]
+            dx, dy = x2 - x1, y2 - y1
+            dist = math.hypot(dx, dy) or 1.0
+            ux, uy = dx / dist, dy / dist
+            kwargs = {"fill": COLORS["preview_edge"], "width": 5}
+            if directed:
+                kwargs["arrow"] = tk.LAST
+                kwargs["arrowshape"] = (10, 12, 5)
+            self._canvas.create_line(
+                x1 + ux * node_r,
+                y1 + uy * node_r,
+                x2 - ux * node_r,
+                y2 - uy * node_r,
+                **kwargs,
+            )
+
         # Draw vertices on top
         source = self._visual_state.get("source")
         active_node = self._visual_state.get("active_node")
@@ -826,6 +1120,10 @@ class GraphView(ttk.Frame):
             elif algo in ("Dijkstra", "Brute-Force TSP") and idx == source:
                 fill = COLORS["node_source_fill"]
                 outline = COLORS["node_source_outline"]
+                outline_w = 3
+            if idx in preview_vertices:
+                fill = COLORS["preview_node_fill"]
+                outline = COLORS["preview_node_outline"]
                 outline_w = 3
 
             self._canvas.create_oval(
